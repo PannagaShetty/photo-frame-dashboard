@@ -47,6 +47,7 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.net.URL;
+import java.util.Calendar;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -85,6 +86,11 @@ import java.util.Map;
  *   the settings panel, turns it off; then any touch shows the dashboard).
  * - Photo settings: hold one finger still on the photos (or Menu > Photo settings) for an on-frame
  *   panel that changes the settings above.
+ * - Night mode: from night_start to night_end (minutes after midnight, default 22:00 to 08:30) the
+ *   photos are replaced by a black screen at the lowest backlight level. The screen stays on, so
+ *   Wi-Fi and touch keep working (this frame drops Wi-Fi while the screen sleeps). A tap shows the
+ *   dashboard at normal brightness; after idle_seconds without a touch it goes dark again. In the
+ *   morning the photos come back. --ez night_mode false turns it off.
  */
 public class MainActivity extends Activity {
   static final String TAG = "HomeHQ";
@@ -101,6 +107,12 @@ public class MainActivity extends Activity {
   static final int DEFAULT_BG_DIM = 15;
   static final String PREF_CLOCK = "show_clock";
   static final String PREF_SWIPE = "swipe_photos";
+  static final String PREF_NIGHT = "night_mode";
+  static final String PREF_NIGHT_START = "night_start";
+  static final String PREF_NIGHT_END = "night_end";
+  static final int DEFAULT_NIGHT_START = 22 * 60;
+  static final int DEFAULT_NIGHT_END = 8 * 60 + 30;
+  static final long NIGHT_CHECK_MS = 20000;
   static final float SWIPE_MIN_PX = 80;
   static final long SETTINGS_HOLD_MS = 1200;
   static final float SETTINGS_SLOP_PX = 40;
@@ -129,6 +141,9 @@ public class MainActivity extends Activity {
   private Button menuButton;
   private Slideshow photos;
   private PhotoSettings photoSettings;
+  // Night mode: the black screen, and a touch that woke it (the rest of that gesture is dropped).
+  private View night;
+  private boolean nightGesture;
   // A touch on the photos: a tap opens the dashboard when it lifts, a still hold opens the settings.
   private boolean settingsHoldPending, settingsHoldFired;
   private float holdX, holdY;
@@ -194,7 +209,23 @@ public class MainActivity extends Activity {
     }
   };
 
-  private final Runnable idle = () -> showPhotos(true);
+  private final Runnable idle = () -> {
+    if (isNight()) showNight();
+    else showPhotos(true);
+  };
+
+  // Starts and ends the night: darkens the photos when the night starts, brings them back in the
+  // morning. The dashboard or the settings panel in use goes dark through the idle timer instead.
+  private final Runnable nightCheck = new Runnable() {
+    @Override
+    public void run() {
+      handler.removeCallbacks(nightCheck);
+      boolean n = isNight();
+      if (n && photos.getVisibility() == View.VISIBLE && !photoSettings.isOpen()) showNight();
+      else if (!n && night.getVisibility() == View.VISIBLE) showPhotos(idleSeconds() > 0);
+      handler.postDelayed(nightCheck, NIGHT_CHECK_MS);
+    }
+  };
 
   private final Runnable settingsHold = () -> {
     settingsHoldPending = false;
@@ -353,6 +384,11 @@ public class MainActivity extends Activity {
     photos = new Slideshow(this, photoDir);
     root.addView(photos, new FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    night = new View(this);
+    night.setBackgroundColor(Color.BLACK);
+    night.setVisibility(View.GONE);
+    root.addView(night, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
     photoSettings = new PhotoSettings(this, getSharedPreferences(PREFS, MODE_PRIVATE), key -> {
       applyPhotoPrefs();
       if (PREF_EDGE_FADE.equals(key)) photos.reload(); // show the change on the next photo now
@@ -360,7 +396,8 @@ public class MainActivity extends Activity {
     root.addView(photoSettings, new FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
     applyPhotoFlags(getIntent());
-    showPhotos(idleSeconds() > 0); // start on the photos
+    if (isNight()) showNight(); // a restart at night stays dark
+    else showPhotos(idleSeconds() > 0); // start on the photos
     setContentView(root);
 
     String url = urlFrom(getIntent());
@@ -376,12 +413,14 @@ public class MainActivity extends Activity {
     super.onResume();
     NavigationService.setDashboardVisible(true);
     resetIdle();
+    nightCheck.run();
   }
 
   @Override
   protected void onPause() {
     cancelExit();
     handler.removeCallbacks(idle);
+    handler.removeCallbacks(nightCheck);
     NavigationService.setDashboardVisible(false);
     super.onPause();
   }
@@ -846,6 +885,9 @@ public class MainActivity extends Activity {
     if (intent != null && intent.hasExtra(PREF_BG_DIM)) edit.putInt(PREF_BG_DIM, intent.getIntExtra(PREF_BG_DIM, DEFAULT_BG_DIM));
     if (intent != null && intent.hasExtra(PREF_CLOCK)) edit.putBoolean(PREF_CLOCK, intent.getBooleanExtra(PREF_CLOCK, true));
     if (intent != null && intent.hasExtra(PREF_SWIPE)) edit.putBoolean(PREF_SWIPE, intent.getBooleanExtra(PREF_SWIPE, true));
+    if (intent != null && intent.hasExtra(PREF_NIGHT)) edit.putBoolean(PREF_NIGHT, intent.getBooleanExtra(PREF_NIGHT, true));
+    if (intent != null && intent.hasExtra(PREF_NIGHT_START)) edit.putInt(PREF_NIGHT_START, minuteOfDay(intent.getIntExtra(PREF_NIGHT_START, DEFAULT_NIGHT_START)));
+    if (intent != null && intent.hasExtra(PREF_NIGHT_END)) edit.putInt(PREF_NIGHT_END, minuteOfDay(intent.getIntExtra(PREF_NIGHT_END, DEFAULT_NIGHT_END)));
     edit.apply();
     applyPhotoPrefs();
     if (pinChanged || photoServer == null) {
@@ -869,6 +911,49 @@ public class MainActivity extends Activity {
     photos.setEdgeFade(prefs.getInt(PREF_EDGE_FADE, 0));
     photos.setBackdropDim(prefs.getInt(PREF_BG_DIM, DEFAULT_BG_DIM));
     photos.setClockShown(prefs.getBoolean(PREF_CLOCK, true));
+    if (night != null) handler.post(nightCheck); // a changed night time applies straight away
+  }
+
+  static int minuteOfDay(int m) {
+    return ((m % (24 * 60)) + 24 * 60) % (24 * 60);
+  }
+
+  /** Whether now is inside the night hours; the hours may run past midnight. */
+  private boolean isNight() {
+    SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+    if (!prefs.getBoolean(PREF_NIGHT, true)) return false;
+    int start = prefs.getInt(PREF_NIGHT_START, DEFAULT_NIGHT_START);
+    int end = prefs.getInt(PREF_NIGHT_END, DEFAULT_NIGHT_END);
+    Calendar c = Calendar.getInstance();
+    int now = c.get(Calendar.HOUR_OF_DAY) * 60 + c.get(Calendar.MINUTE);
+    if (start == end) return false;
+    return start < end ? now >= start && now < end : now >= start || now < end;
+  }
+
+  /** The black, dimmed screen. Touch keeps working, since the screen never sleeps. */
+  private void showNight() {
+    handler.removeCallbacks(idle);
+    if (night.getVisibility() != View.VISIBLE) Log.i(TAG, "Night: screen dark");
+    cancelExit();
+    cancelPageTouches();
+    photos.stop();
+    photos.setVisibility(View.GONE);
+    night.setVisibility(View.VISIBLE);
+    setBrightness(0f); // the lowest level the frame allows (1 of 255), not fully off
+  }
+
+  private void hideNight() {
+    if (night.getVisibility() != View.VISIBLE) return;
+    Log.i(TAG, "Night: screen on");
+    night.setVisibility(View.GONE);
+    setBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE);
+  }
+
+  private void setBrightness(float b) {
+    WindowManager.LayoutParams lp = getWindow().getAttributes();
+    if (lp.screenBrightness == b) return;
+    lp.screenBrightness = b;
+    getWindow().setAttributes(lp);
   }
 
   private void openPhotoSettings() {
@@ -909,6 +994,7 @@ public class MainActivity extends Activity {
 
   private void showPhotos(boolean show) {
     handler.removeCallbacks(idle);
+    hideNight();
     if (show) {
       cancelExit();
       cancelPageTouches();
@@ -924,7 +1010,9 @@ public class MainActivity extends Activity {
     handler.removeCallbacks(idle);
     if (photoSettings != null && photoSettings.isOpen()) return; // the panel closes itself first
     int s = idleSeconds();
-    if (s > 0 && photos != null && photos.getVisibility() != View.VISIBLE) handler.postDelayed(idle, s * 1000L);
+    if (s <= 0 && isNight()) s = DEFAULT_IDLE_S; // with the slideshow off, still go dark at night
+    if (s > 0 && photos != null && photos.getVisibility() != View.VISIBLE
+        && (night == null || night.getVisibility() != View.VISIBLE)) handler.postDelayed(idle, s * 1000L);
   }
 
   private byte[] readRaw(int id) {
@@ -953,6 +1041,18 @@ public class MainActivity extends Activity {
   @Override
   public boolean dispatchTouchEvent(MotionEvent e) {
     if (photoSettings.isOpen() && !swallowGesture) return super.dispatchTouchEvent(e);
+    // A touch on the dark screen shows the dashboard; the rest of that touch goes nowhere.
+    if (e.getActionMasked() == MotionEvent.ACTION_DOWN && night.getVisibility() == View.VISIBLE) {
+      nightGesture = true;
+      showPhotos(false);
+    }
+    if (nightGesture) {
+      if (e.getActionMasked() == MotionEvent.ACTION_UP || e.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+        nightGesture = false;
+        resetIdle();
+      }
+      return true;
+    }
     if (e.getActionMasked() == MotionEvent.ACTION_DOWN && photos.getVisibility() == View.VISIBLE) {
       swallowGesture = true;
       settingsHoldFired = false;

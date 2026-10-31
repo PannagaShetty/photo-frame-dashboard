@@ -16,6 +16,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * The on-frame photo settings: a dark overlay over the running slideshow with one row of large
@@ -29,6 +30,7 @@ final class PhotoSettings extends FrameLayout {
   static final int SOFT_EDGE_PX = 30;
   static final int SOFT_EDGE_DIM = 15;
   static final int HARD_EDGE_DIM = 40;
+  static final int NIGHT_STEP_MIN = 15;
 
   interface OnChange {
     void changed(String key);
@@ -55,6 +57,7 @@ final class PhotoSettings extends FrameLayout {
   private final Runnable onClose;
   private final Handler handler = new Handler(Looper.getMainLooper());
   private final List<Row> rows = new ArrayList<>();
+  private final List<Runnable> refreshers = new ArrayList<>(); // the night time rows
   private final Runnable autoClose = this::close;
 
   PhotoSettings(Context context, SharedPreferences prefs, OnChange onChange, Runnable onClose) {
@@ -122,6 +125,18 @@ final class PhotoSettings extends FrameLayout {
         return MainActivity.PREF_LAYOUT;
       }
     });
+    rows.add(new Row("Night mode", "On", "Off") {
+      @Override
+      int current() {
+        return prefs.getBoolean(MainActivity.PREF_NIGHT, true) ? 0 : 1;
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit().putBoolean(MainActivity.PREF_NIGHT, i == 0).apply();
+        return MainActivity.PREF_NIGHT;
+      }
+    });
 
     LinearLayout column = new LinearLayout(context);
     column.setOrientation(LinearLayout.VERTICAL);
@@ -129,6 +144,8 @@ final class PhotoSettings extends FrameLayout {
     TextView title = text(context, "Photo settings", 30, Color.WHITE);
     column.addView(title);
     for (Row row : rows) column.addView(rowView(context, row));
+    column.addView(timeView(context, "Dark from", MainActivity.PREF_NIGHT_START, MainActivity.DEFAULT_NIGHT_START));
+    column.addView(timeView(context, "Photos back at", MainActivity.PREF_NIGHT_END, MainActivity.DEFAULT_NIGHT_END));
     TextView done = button(context, "Done");
     done.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
     done.setOnClickListener(v -> close());
@@ -212,7 +229,47 @@ final class PhotoSettings extends FrameLayout {
     return line;
   }
 
+  /** A time of day with - and + buttons, in NIGHT_STEP_MIN steps, wrapping past midnight. */
+  private View timeView(Context context, String labelText, String key, int fallback) {
+    LinearLayout line = new LinearLayout(context);
+    line.setOrientation(LinearLayout.HORIZONTAL);
+    line.setGravity(Gravity.CENTER_VERTICAL);
+    line.setPadding(0, dp(14), 0, 0);
+    TextView label = text(context, labelText, 20, Color.rgb(220, 220, 220));
+    line.addView(label, new LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT));
+    TextView minus = button(context, "\u2212");
+    TextView value = text(context, "", 24, Color.WHITE);
+    value.setGravity(Gravity.CENTER);
+    TextView plus = button(context, "+");
+    styleButton(minus, false);
+    styleButton(plus, false);
+    Runnable show = () -> {
+      int m = prefs.getInt(key, fallback);
+      value.setText(String.format(Locale.ROOT, "%02d:%02d", m / 60, m % 60));
+    };
+    refreshers.add(show);
+    for (int step : new int[] {-NIGHT_STEP_MIN, NIGHT_STEP_MIN}) {
+      (step < 0 ? minus : plus).setOnClickListener(v -> {
+        int m = prefs.getInt(key, fallback);
+        // Snap a value set over adb to the step, then move one step.
+        m = step < 0 ? (m + NIGHT_STEP_MIN - 1) / NIGHT_STEP_MIN * NIGHT_STEP_MIN - NIGHT_STEP_MIN
+            : m / NIGHT_STEP_MIN * NIGHT_STEP_MIN + NIGHT_STEP_MIN;
+        prefs.edit().putInt(key, MainActivity.minuteOfDay(m)).apply();
+        show.run();
+        onChange.changed(key);
+      });
+    }
+    LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(56), 1f);
+    size.setMargins(dp(4), 0, dp(4), 0);
+    line.addView(minus, size);
+    line.addView(value, new LinearLayout.LayoutParams(0, dp(56), 1f));
+    line.addView(plus, new LinearLayout.LayoutParams(size));
+    line.addView(new View(context), new LinearLayout.LayoutParams(0, 1, 2));
+    return line;
+  }
+
   private void refresh() {
+    for (Runnable r : refreshers) r.run();
     for (Row row : rows) {
       int current = row.current();
       for (int i = 0; i < row.buttons.size(); i++) styleButton(row.buttons.get(i), i == current);
