@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frame photos</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f6f5f2; --fg: #1d1d1f; --muted: #6e6e73; --card: #fff; --line: #ddd; --accent: #0a66d8; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141414; --fg: #f2f2f2; --muted: #a0a0a5; --card: #1f1f1f; --line: #333; --accent: #4c9bff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+  h1 { font-size: 28px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  #drop { border: 2px dashed var(--line); border-radius: 14px; padding: 28px 16px; text-align: center; background: var(--card); cursor: pointer; }
+  #drop.over { border-color: var(--accent); }
+  #drop b { color: var(--accent); }
+  #status { min-height: 1.4em; margin: 12px 0 20px; color: var(--muted); }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
+  figure { margin: 0; position: relative; background: var(--card); border-radius: 10px; overflow: hidden; aspect-ratio: 16 / 10; }
+  figure img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  figure button { position: absolute; top: 6px; right: 6px; border: 0; border-radius: 8px; padding: 4px 10px; background: rgba(0,0,0,.65); color: #fff; font: inherit; font-size: 14px; cursor: pointer; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Frame photos</h1>
+  <p class="sub" id="summary">Loading…</p>
+  <div id="drop" tabindex="0" role="button">Drop photos here or <b>choose photos</b></div>
+  <input id="pick" type="file" accept="image/*" multiple hidden>
+  <div id="status" aria-live="polite"></div>
+  <div id="grid"></div>
+</main>
+<script>
+// Photos are shrunk to the frame's screen in this browser before upload (it also turns HEIC
+// from an iPhone into JPEG, which the frame can't read), so they stay small on the frame.
+var MAX_W = 1920, MAX_H = 1200, QUALITY = 0.88;
+var grid = document.getElementById('grid'), statusEl = document.getElementById('status');
+var drop = document.getElementById('drop'), pick = document.getElementById('pick');
+
+function mb(n) { return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + ' MB'; }
+
+function refresh() {
+  return fetch('/api/photos', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    document.getElementById('summary').textContent = d.photos.length + (d.photos.length === 1 ? ' photo' : ' photos') +
+      ' on the frame · ' + (d.free / 1073741824).toFixed(1) + ' GB free. New photos show up in the slideshow right away.';
+    grid.innerHTML = '';
+    if (!d.photos.length) { grid.innerHTML = '<p class="empty">No photos yet.</p>'; return; }
+    d.photos.forEach(function (p) {
+      var f = document.createElement('figure');
+      var img = document.createElement('img');
+      img.loading = 'lazy'; img.alt = p.name; img.src = '/photos/' + encodeURIComponent(p.name);
+      var del = document.createElement('button');
+      del.textContent = 'Delete';
+      del.onclick = function () {
+        if (!confirm('Delete this photo from the frame?')) return;
+        fetch('/photos/' + encodeURIComponent(p.name), { method: 'DELETE' }).then(refresh);
+      };
+      f.appendChild(img); f.appendChild(del); grid.appendChild(f);
+    });
+  }).catch(function () { statusEl.textContent = 'Could not reach the frame.'; });
+}
+
+function shrink(file) {
+  return new Promise(function (resolve, reject) {
+    var url = URL.createObjectURL(file), img = new Image();
+    img.onload = function () {
+      var s = Math.min(1, MAX_W / img.naturalWidth, MAX_H / img.naturalHeight);
+      if (img.naturalWidth < img.naturalHeight) s = Math.min(1, MAX_H / img.naturalWidth, MAX_W / img.naturalHeight);
+      var c = document.createElement('canvas');
+      c.width = Math.round(img.naturalWidth * s); c.height = Math.round(img.naturalHeight * s);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(function (b) { b ? resolve(b) : reject(new Error('encode')); }, 'image/jpeg', QUALITY);
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('decode')); };
+    img.src = url;
+  });
+}
+
+function safeName(file, i) {
+  var base = file.name.replace(/\.[^.]*$/, '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^[^A-Za-z0-9]+/, '').slice(0, 60);
+  return (base || 'photo') + '-' + Date.now().toString(36) + i + '.jpg';
+}
+
+function upload(files) {
+  files = Array.prototype.filter.call(files, function (f) { return /^image\//.test(f.type) || /\.(heic|heif)$/i.test(f.name); });
+  if (!files.length) return;
+  var done = 0, failed = 0, unreadable = 0;
+  var chain = Promise.resolve();
+  files.forEach(function (file, i) {
+    chain = chain.then(function () {
+      statusEl.textContent = 'Uploading ' + (done + failed + 1) + ' of ' + files.length + '…';
+      return shrink(file).then(function (blob) {
+        return fetch('/photos/' + encodeURIComponent(safeName(file, i)), { method: 'PUT', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
+      }).then(function (r) { if (!r.ok) throw new Error(r.status); done++; })
+        .catch(function (e) { failed++; if (e && e.message === 'decode') unreadable++; });
+    });
+  });
+  chain.then(function () {
+    statusEl.textContent = 'Added ' + done + (done === 1 ? ' photo' : ' photos') + (failed ? ', ' + failed + ' failed' : '') + '.' +
+      (unreadable ? ' This browser couldn\'t open ' + unreadable + (unreadable === 1 ? ' photo' : ' photos') +
+        '. HEIC photos from an iPhone need Safari; Chrome, Arc and Dia can\'t read them.' : '');
+    pick.value = '';
+    refresh();
+  });
+}
+
+drop.onclick = function () { pick.click(); };
+drop.onkeydown = function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick.click(); } };
+pick.onchange = function () { upload(pick.files); };
+drop.ondragover = function (e) { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = function () { drop.classList.remove('over'); };
+drop.ondrop = function (e) { e.preventDefault(); drop.classList.remove('over'); upload(e.dataTransfer.files); };
+refresh();
+</script>
+</body>
+</html>

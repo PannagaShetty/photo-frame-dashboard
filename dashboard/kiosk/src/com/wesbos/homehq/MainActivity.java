@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -38,9 +39,13 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
+import java.nio.charset.StandardCharsets;
 import java.net.URL;
 import java.util.HashMap;
 import java.util.Locale;
@@ -65,6 +70,21 @@ import java.util.Map;
  *     adb shell cmd package set-home-activity com.wesbos.homehq/.Home
  * - Wi-Fi with a sign-in page (captive portal): when the dashboard can't load on Wi-Fi, the kiosk
  *   checks for one and shows it, so the terms can be accepted; then it returns to the dashboard.
+ * - Photo frame: after idle_seconds (default 30) without a touch, a slideshow of the photos stored
+ *   on the device covers the dashboard; a touch dismisses it and is not passed to the page. It needs
+ *   no network, so it keeps working when the dashboard's server is off. Photos are added from a
+ *   browser on the local network through PhotoServer, once a PIN is set:
+ *     adb shell am start -n com.wesbos.homehq/.MainActivity --es photo_pin <pin>
+ *   Optional: --ei idle_seconds <n> (0 turns the slideshow off), --ei slide_seconds <n> (default 15)
+ *   and --es photo_layout strip (photos side by side, the centred one changing every slide_seconds;
+ *   "single", one photo at a time, is the default) and --ei edge_fade_px <n> (single mode: fade the
+ *   sides of photos narrower than the screen into the blurred backdrop; 0, the default, is off) and
+ *   --ei bg_dim_percent <n> (how much darker the blurred backdrop is; default 15) and
+ *   --ez show_clock false (hides the time and date).
+ * - Swipe left or right on the photos for the next or previous one (--ez swipe_photos false, or
+ *   the settings panel, turns it off; then any touch shows the dashboard).
+ * - Photo settings: hold one finger still on the photos (or Menu > Photo settings) for an on-frame
+ *   panel that changes the settings above.
  */
 public class MainActivity extends Activity {
   static final String TAG = "HomeHQ";
@@ -72,6 +92,21 @@ public class MainActivity extends Activity {
   static final String PREFS = "kiosk";
   static final String PREF_URL = "url";
   static final String PREF_MENU_BUTTON = "menu_button";
+  static final String PREF_PIN = "photo_pin";
+  static final String PREF_IDLE = "idle_seconds";
+  static final String PREF_SLIDE = "slide_seconds";
+  static final String PREF_LAYOUT = "photo_layout";
+  static final String PREF_EDGE_FADE = "edge_fade_px";
+  static final String PREF_BG_DIM = "bg_dim_percent";
+  static final int DEFAULT_BG_DIM = 15;
+  static final String PREF_CLOCK = "show_clock";
+  static final String PREF_SWIPE = "swipe_photos";
+  static final float SWIPE_MIN_PX = 80;
+  static final long SETTINGS_HOLD_MS = 1200;
+  static final float SETTINGS_SLOP_PX = 40;
+  static final int DEFAULT_IDLE_S = 30;
+  static final int DEFAULT_SLIDE_S = 15;
+  static final int MIN_PIN_LENGTH = 4;
   static final long EXIT_HOLD_MS = 1500;
   static final int CANCEL_POINTER_IDS = 10; // touch ids 0-9
   static final long RETRY_MS = 5000;
@@ -92,6 +127,14 @@ public class MainActivity extends Activity {
 
   private WebView web;
   private Button menuButton;
+  private Slideshow photos;
+  private PhotoSettings photoSettings;
+  // A touch on the photos: a tap opens the dashboard when it lifts, a still hold opens the settings.
+  private boolean settingsHoldPending, settingsHoldFired;
+  private float holdX, holdY;
+  private PhotoServer photoServer;
+  // A touch that dismissed the slideshow: the rest of that gesture is not passed to the page.
+  private boolean swallowGesture;
   private final Handler handler = new Handler(Looper.getMainLooper());
   // Not cleared in onDestroy, so a navigation rebind that has started always finishes.
   private final Handler rebindHandler = new Handler(Looper.getMainLooper());
@@ -140,6 +183,7 @@ public class MainActivity extends Activity {
   private final BroadcastReceiver networkChange = new BroadcastReceiver() {
     @Override
     public void onReceive(Context context, Intent intent) {
+      updatePhotoHint(); // the frame's address may have changed
       if (retryUrl == null || offline.getVisibility() != View.VISIBLE || !wifiConnected()) return;
       Log.i(TAG, "Wi-Fi connected or clock changed, retrying now");
       showOffline();
@@ -148,6 +192,14 @@ public class MainActivity extends Activity {
       retryPending = true;
       handler.post(retry);
     }
+  };
+
+  private final Runnable idle = () -> showPhotos(true);
+
+  private final Runnable settingsHold = () -> {
+    settingsHoldPending = false;
+    settingsHoldFired = true;
+    openPhotoSettings();
   };
 
   // While the sign-in page is up, check every few seconds whether the frame is online yet.
@@ -162,12 +214,14 @@ public class MainActivity extends Activity {
       cancelPageTouches();
       new AlertDialog.Builder(MainActivity.this)
           .setTitle("Home HQ")
-          .setItems(new String[] {"Open launcher", "Android settings", "Wi-Fi settings", "Reload dashboard"},
+          .setItems(new String[] {"Open launcher", "Android settings", "Wi-Fi settings", "Reload dashboard",
+              "Photo settings"},
               (dialog, which) -> {
                 if (which == 0) openLauncher();
                 else if (which == 1) startActivity(new Intent(Settings.ACTION_SETTINGS));
                 else if (which == 2) openWifiSettings();
-                else web.reload();
+                else if (which == 3) web.reload();
+                else openPhotoSettings();
               })
           .setNegativeButton("Back to dashboard", null).show();
     }
@@ -294,6 +348,19 @@ public class MainActivity extends Activity {
     menuPosition.setMargins(dp(12), dp(12), dp(12), dp(12));
     root.addView(menuButton, menuPosition);
     applyMenuButtonFlag(getIntent());
+    File photoDir = new File(getFilesDir(), "photos");
+    if (!photoDir.isDirectory() && !photoDir.mkdirs()) Log.w(TAG, "Could not create " + photoDir);
+    photos = new Slideshow(this, photoDir);
+    root.addView(photos, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    photoSettings = new PhotoSettings(this, getSharedPreferences(PREFS, MODE_PRIVATE), key -> {
+      applyPhotoPrefs();
+      if (PREF_EDGE_FADE.equals(key)) photos.reload(); // show the change on the next photo now
+    }, this::resetIdle);
+    root.addView(photoSettings, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    applyPhotoFlags(getIntent());
+    showPhotos(idleSeconds() > 0); // start on the photos
     setContentView(root);
 
     String url = urlFrom(getIntent());
@@ -308,11 +375,13 @@ public class MainActivity extends Activity {
   protected void onResume() {
     super.onResume();
     NavigationService.setDashboardVisible(true);
+    resetIdle();
   }
 
   @Override
   protected void onPause() {
     cancelExit();
+    handler.removeCallbacks(idle);
     NavigationService.setDashboardVisible(false);
     super.onPause();
   }
@@ -324,6 +393,7 @@ public class MainActivity extends Activity {
     applyDebugFlag(intent);
     applyHomeFlag(intent);
     applyMenuButtonFlag(intent);
+    applyPhotoFlags(intent);
     String url = urlFrom(intent);
     if (url != null) {
       closePortal();
@@ -389,6 +459,11 @@ public class MainActivity extends Activity {
     headers.put("Cache-Control", "no-cache");
     if (path.contains("..") || path.contains("//")) {
       return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", headers, null);
+    }
+    if (path.equals("/kiosk/idle.json")) {
+      // Lets the bundled page say when the photos come back, using the current setting.
+      byte[] json = ("{\"idle_seconds\":" + idleSeconds() + "}").getBytes(StandardCharsets.UTF_8);
+      return new WebResourceResponse("application/json", "utf-8", 200, "OK", headers, new ByteArrayInputStream(json));
     }
     try {
       InputStream in = getAssets().open(LOCAL_ASSETS + path);
@@ -724,6 +799,8 @@ public class MainActivity extends Activity {
   protected void onDestroy() {
     unregisterReceiver(networkChange);
     handler.removeCallbacksAndMessages(null);
+    photos.stop();
+    if (photoServer != null) photoServer.stop();
     if (web != null) web.destroy();
     super.onDestroy();
   }
@@ -745,6 +822,123 @@ public class MainActivity extends Activity {
         .getBoolean(PREF_MENU_BUTTON, false) ? View.VISIBLE : View.GONE);
   }
 
+  /** Saves photo settings from adb extras, then (re)starts the photo page with the saved PIN. */
+  private void applyPhotoFlags(Intent intent) {
+    SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+    SharedPreferences.Editor edit = prefs.edit();
+    boolean pinChanged = false;
+    if (intent != null && intent.hasExtra(PREF_PIN)) {
+      String pin = intent.getStringExtra(PREF_PIN);
+      if (pin == null || pin.isEmpty()) {
+        edit.remove(PREF_PIN);
+        pinChanged = true;
+      } else if (pin.length() >= MIN_PIN_LENGTH) {
+        edit.putString(PREF_PIN, pin);
+        pinChanged = true;
+      } else {
+        Log.w(TAG, "Photo PIN not saved: use at least " + MIN_PIN_LENGTH + " characters");
+      }
+    }
+    if (intent != null && intent.hasExtra(PREF_IDLE)) edit.putInt(PREF_IDLE, Math.max(0, intent.getIntExtra(PREF_IDLE, DEFAULT_IDLE_S)));
+    if (intent != null && intent.hasExtra(PREF_SLIDE)) edit.putInt(PREF_SLIDE, intent.getIntExtra(PREF_SLIDE, DEFAULT_SLIDE_S));
+    if (intent != null && intent.hasExtra(PREF_LAYOUT)) edit.putString(PREF_LAYOUT, intent.getStringExtra(PREF_LAYOUT));
+    if (intent != null && intent.hasExtra(PREF_EDGE_FADE)) edit.putInt(PREF_EDGE_FADE, intent.getIntExtra(PREF_EDGE_FADE, 0));
+    if (intent != null && intent.hasExtra(PREF_BG_DIM)) edit.putInt(PREF_BG_DIM, intent.getIntExtra(PREF_BG_DIM, DEFAULT_BG_DIM));
+    if (intent != null && intent.hasExtra(PREF_CLOCK)) edit.putBoolean(PREF_CLOCK, intent.getBooleanExtra(PREF_CLOCK, true));
+    if (intent != null && intent.hasExtra(PREF_SWIPE)) edit.putBoolean(PREF_SWIPE, intent.getBooleanExtra(PREF_SWIPE, true));
+    edit.apply();
+    applyPhotoPrefs();
+    if (pinChanged || photoServer == null) {
+      if (photoServer != null) photoServer.stop();
+      photoServer = null;
+      String pin = prefs.getString(PREF_PIN, null);
+      if (pin != null) {
+        photoServer = new PhotoServer(photos.dir(), pin, readRaw(R.raw.photos), () -> handler.post(photos::reload));
+        photoServer.start();
+      }
+    }
+    updatePhotoHint();
+    resetIdle();
+  }
+
+  /** Applies the saved look and timing of the photos (from adb extras or the settings panel). */
+  private void applyPhotoPrefs() {
+    SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+    photos.setSlideMs(prefs.getInt(PREF_SLIDE, DEFAULT_SLIDE_S) * 1000L);
+    photos.setStrip("strip".equals(prefs.getString(PREF_LAYOUT, "single")));
+    photos.setEdgeFade(prefs.getInt(PREF_EDGE_FADE, 0));
+    photos.setBackdropDim(prefs.getInt(PREF_BG_DIM, DEFAULT_BG_DIM));
+    photos.setClockShown(prefs.getBoolean(PREF_CLOCK, true));
+  }
+
+  private void openPhotoSettings() {
+    Log.i(TAG, "Opening photo settings");
+    handler.removeCallbacks(idle);
+    photoSettings.open();
+  }
+
+  /** A touch on the photos that ended without a hold: a sideways swipe changes the photo, a tap shows the dashboard. */
+  private void photoGesture(float dx, float dy) {
+    if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_SWIPE, true)) {
+      showPhotos(false);
+      return;
+    }
+    if (Math.abs(dx) > SWIPE_MIN_PX && Math.abs(dx) > 1.5f * Math.abs(dy)) {
+      photos.swipe(dx < 0 ? 1 : -1);
+    } else if (Math.hypot(dx, dy) <= SETTINGS_SLOP_PX) {
+      showPhotos(false);
+    } // other moves (mostly vertical) do nothing
+  }
+
+  private void cancelSettingsHold() {
+    settingsHoldPending = false;
+    handler.removeCallbacks(settingsHold);
+  }
+
+  private int idleSeconds() {
+    return getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_IDLE, DEFAULT_IDLE_S);
+  }
+
+  private void updatePhotoHint() {
+    if (photos == null) return;
+    String ip = Slideshow.wifiAddress();
+    if (photoServer == null) photos.setServerHint("Set a PIN to turn on the photo page (see the kiosk README).");
+    else if (ip == null) photos.setServerHint("Connect the frame to Wi-Fi to add photos from a browser.");
+    else photos.setServerHint("Add some from a browser on your home network:\nhttp://" + ip + ":" + PhotoServer.PORT + "/");
+  }
+
+  private void showPhotos(boolean show) {
+    handler.removeCallbacks(idle);
+    if (show) {
+      cancelExit();
+      cancelPageTouches();
+      photos.setVisibility(View.VISIBLE);
+      photos.start();
+    } else {
+      photos.stop();
+      photos.setVisibility(View.GONE);
+    }
+  }
+
+  private void resetIdle() {
+    handler.removeCallbacks(idle);
+    if (photoSettings != null && photoSettings.isOpen()) return; // the panel closes itself first
+    int s = idleSeconds();
+    if (s > 0 && photos != null && photos.getVisibility() != View.VISIBLE) handler.postDelayed(idle, s * 1000L);
+  }
+
+  private byte[] readRaw(int id) {
+    try (InputStream in = getResources().openRawResource(id)) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      byte[] buf = new byte[8192];
+      int n;
+      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+      return out.toByteArray();
+    } catch (IOException e) {
+      return new byte[0];
+    }
+  }
+
   /** Turns the Home alias on or off. The shell can't enable a component of a release app. */
   private void applyHomeFlag(Intent intent) {
     if (intent == null || !intent.hasExtra("home")) return;
@@ -758,6 +952,42 @@ public class MainActivity extends Activity {
   /** Watches for the two-finger exit hold; all touches still go to the page (after a stale-touch reset). */
   @Override
   public boolean dispatchTouchEvent(MotionEvent e) {
+    if (photoSettings.isOpen() && !swallowGesture) return super.dispatchTouchEvent(e);
+    if (e.getActionMasked() == MotionEvent.ACTION_DOWN && photos.getVisibility() == View.VISIBLE) {
+      swallowGesture = true;
+      settingsHoldFired = false;
+      settingsHoldPending = true;
+      holdX = e.getX();
+      holdY = e.getY();
+      handler.postDelayed(settingsHold, SETTINGS_HOLD_MS);
+    }
+    if (swallowGesture) {
+      switch (e.getActionMasked()) {
+        case MotionEvent.ACTION_MOVE:
+          if (settingsHoldPending && Math.hypot(e.getX() - holdX, e.getY() - holdY) > SETTINGS_SLOP_PX) {
+            cancelSettingsHold();
+          }
+          break;
+        case MotionEvent.ACTION_POINTER_DOWN:
+          cancelSettingsHold();
+          break;
+        case MotionEvent.ACTION_UP:
+          cancelSettingsHold();
+          swallowGesture = false;
+          if (!settingsHoldFired) photoGesture(e.getX() - holdX, e.getY() - holdY);
+          resetIdle();
+          break;
+        case MotionEvent.ACTION_CANCEL:
+          cancelSettingsHold();
+          swallowGesture = false;
+          resetIdle();
+          break;
+        default:
+          break;
+      }
+      return true;
+    }
+    resetIdle();
     switch (e.getActionMasked()) {
       case MotionEvent.ACTION_DOWN:
         // Android sends DOWN only when every earlier finger has lifted. If the page still holds a

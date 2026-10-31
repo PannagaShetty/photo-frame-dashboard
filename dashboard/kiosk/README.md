@@ -233,3 +233,25 @@ The kiosk targets Android 9 (SDK 28); the minimum is still Android 6 (SDK 23). A
 refuses to install targets below 24 (`INSTALL_FAILED_DEPRECATED_SDK_VERSION`), and Android 14
 and later show a "built for an older version of Android" dialog on the first launch for targets
 below 28.
+
+## Photo frame mode
+
+After 30 seconds without a touch, a slideshow of photos stored on the frame covers the
+dashboard. A touch dismisses it, and that touch is not passed to the page. The slideshow needs
+no network, so it keeps running when the dashboard's server (Home Assistant, say) is off.
+
+Photos live in the kiosk's private storage. To add or remove them from a browser on the same
+network, set a PIN (at least 4 characters; longer is better) once:
+
+```sh
+adb shell am start -n com.wesbos.homehq/.MainActivity --es photo_pin 482913
+```
+
+Then open `http://<frame-ip>:8080/` and enter the PIN as the password (any user name). The page
+shrinks each photo to 1920×1200 JPEG in the browser before upload, which also converts iPhone
+HEIC photos. The empty slideshow shows the frame's address. Anyone on the network who knows the
+PIN can change the photos, and the page is plain HTTP; keep the frame on a trusted network.
+
+Optional: `--ei idle_seconds 60` changes the delay (`0` turns the slideshow off), and
+`--ei slide_seconds 20` how long each photo shows (default 15). `--es photo_pin ''` turns the
+page off.

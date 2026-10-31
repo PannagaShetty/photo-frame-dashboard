@@ -1,0 +1,249 @@
+package com.wesbos.homehq;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * The on-frame photo settings: a dark overlay over the running slideshow with one row of large
+ * buttons per setting, the current value highlighted. A choice is saved to the kiosk prefs and
+ * applied at once through onChange (given the pref key). Closes on Done, or after a minute
+ * without a touch. Nothing network-related or the PIN is shown here.
+ */
+final class PhotoSettings extends FrameLayout {
+  static final long AUTO_CLOSE_MS = 60000;
+  static final int ACCENT = Color.rgb(76, 155, 255);
+  static final int SOFT_EDGE_PX = 30;
+  static final int SOFT_EDGE_DIM = 15;
+  static final int HARD_EDGE_DIM = 40;
+
+  interface OnChange {
+    void changed(String key);
+  }
+
+  /** One setting: its button labels, which one is current, and what choosing one does. */
+  private abstract static class Row {
+    final String label;
+    final String[] names;
+    final List<TextView> buttons = new ArrayList<>();
+
+    Row(String label, String... names) {
+      this.label = label;
+      this.names = names;
+    }
+
+    abstract int current();
+
+    abstract String choose(int i); // returns the pref key it changed
+  }
+
+  private final SharedPreferences prefs;
+  private final OnChange onChange;
+  private final Runnable onClose;
+  private final Handler handler = new Handler(Looper.getMainLooper());
+  private final List<Row> rows = new ArrayList<>();
+  private final Runnable autoClose = this::close;
+
+  PhotoSettings(Context context, SharedPreferences prefs, OnChange onChange, Runnable onClose) {
+    super(context);
+    this.prefs = prefs;
+    this.onChange = onChange;
+    this.onClose = onClose;
+    setBackgroundColor(0xD9000000);
+    setClickable(true); // keep touches off the photos and page underneath
+    setVisibility(View.GONE);
+
+    // On: photo edges fade into a lightly darkened backdrop. Off: hard edges, darker backdrop.
+    rows.add(new Row("Soft edges", "On", "Off") {
+      @Override
+      int current() {
+        return prefs.getInt(MainActivity.PREF_EDGE_FADE, 0) > 0 ? 0 : 1;
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit()
+            .putInt(MainActivity.PREF_EDGE_FADE, i == 0 ? SOFT_EDGE_PX : 0)
+            .putInt(MainActivity.PREF_BG_DIM, i == 0 ? SOFT_EDGE_DIM : HARD_EDGE_DIM)
+            .apply();
+        return MainActivity.PREF_EDGE_FADE;
+      }
+    });
+    rows.add(intRow("Seconds per photo", MainActivity.PREF_SLIDE, MainActivity.DEFAULT_SLIDE_S,
+        new int[] {5, 8, 12, 20, 30}, "5", "8", "12", "20", "30"));
+    rows.add(intRow("Back to photos after", MainActivity.PREF_IDLE, MainActivity.DEFAULT_IDLE_S,
+        new int[] {15, 30, 60, 120}, "15 s", "30 s", "1 min", "2 min"));
+    rows.add(new Row("Clock and date", "On", "Off") {
+      @Override
+      int current() {
+        return prefs.getBoolean(MainActivity.PREF_CLOCK, true) ? 0 : 1;
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit().putBoolean(MainActivity.PREF_CLOCK, i == 0).apply();
+        return MainActivity.PREF_CLOCK;
+      }
+    });
+    rows.add(new Row("Swipe to change photos", "On", "Off") {
+      @Override
+      int current() {
+        return prefs.getBoolean(MainActivity.PREF_SWIPE, true) ? 0 : 1;
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit().putBoolean(MainActivity.PREF_SWIPE, i == 0).apply();
+        return MainActivity.PREF_SWIPE;
+      }
+    });
+    rows.add(new Row("Layout", "One photo", "Carousel") {
+      @Override
+      int current() {
+        return "strip".equals(prefs.getString(MainActivity.PREF_LAYOUT, "single")) ? 1 : 0;
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit().putString(MainActivity.PREF_LAYOUT, i == 1 ? "strip" : "single").apply();
+        return MainActivity.PREF_LAYOUT;
+      }
+    });
+
+    LinearLayout column = new LinearLayout(context);
+    column.setOrientation(LinearLayout.VERTICAL);
+    column.setPadding(dp(40), dp(28), dp(40), dp(28));
+    TextView title = text(context, "Photo settings", 30, Color.WHITE);
+    column.addView(title);
+    for (Row row : rows) column.addView(rowView(context, row));
+    TextView done = button(context, "Done");
+    done.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+    done.setOnClickListener(v -> close());
+    styleButton(done, true);
+    LinearLayout.LayoutParams doneSize = new LinearLayout.LayoutParams(dp(200), dp(64));
+    doneSize.gravity = Gravity.END;
+    doneSize.topMargin = dp(24);
+    column.addView(done, doneSize);
+
+    ScrollView scroll = new ScrollView(context);
+    scroll.addView(column);
+    addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+  }
+
+  boolean isOpen() {
+    return getVisibility() == View.VISIBLE;
+  }
+
+  void open() {
+    refresh();
+    setVisibility(View.VISIBLE);
+    bringToFront();
+    handler.removeCallbacks(autoClose);
+    handler.postDelayed(autoClose, AUTO_CLOSE_MS);
+  }
+
+  void close() {
+    handler.removeCallbacks(autoClose);
+    if (!isOpen()) return;
+    setVisibility(View.GONE);
+    onClose.run();
+  }
+
+  @Override
+  public boolean dispatchTouchEvent(MotionEvent e) {
+    handler.removeCallbacks(autoClose);
+    handler.postDelayed(autoClose, AUTO_CLOSE_MS);
+    return super.dispatchTouchEvent(e);
+  }
+
+  private Row intRow(String label, String key, int fallback, int[] values, String... names) {
+    return new Row(label, names) {
+      @Override
+      int current() {
+        int v = prefs.getInt(key, fallback);
+        for (int i = 0; i < values.length; i++) if (values[i] == v) return i;
+        return -1; // a value set over adb that isn't one of the buttons
+      }
+
+      @Override
+      String choose(int i) {
+        prefs.edit().putInt(key, values[i]).apply();
+        return key;
+      }
+    };
+  }
+
+  private View rowView(Context context, Row row) {
+    LinearLayout line = new LinearLayout(context);
+    line.setOrientation(LinearLayout.HORIZONTAL);
+    line.setGravity(Gravity.CENTER_VERTICAL);
+    line.setPadding(0, dp(14), 0, 0);
+    TextView label = text(context, row.label, 20, Color.rgb(220, 220, 220));
+    line.addView(label, new LinearLayout.LayoutParams(dp(300), LinearLayout.LayoutParams.WRAP_CONTENT));
+    for (int i = 0; i < row.names.length; i++) {
+      TextView b = button(context, row.names[i]);
+      final int choice = i;
+      b.setOnClickListener(v -> {
+        String key = row.choose(choice);
+        refresh();
+        onChange.changed(key);
+      });
+      row.buttons.add(b);
+      LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(56), 1f);
+      size.setMargins(dp(4), 0, dp(4), 0);
+      line.addView(b, size);
+    }
+    // Rows with fewer buttons keep the same button width as the longest row.
+    int spare = 5 - row.names.length;
+    if (spare > 0) line.addView(new View(context), new LinearLayout.LayoutParams(0, 1, spare));
+    return line;
+  }
+
+  private void refresh() {
+    for (Row row : rows) {
+      int current = row.current();
+      for (int i = 0; i < row.buttons.size(); i++) styleButton(row.buttons.get(i), i == current);
+    }
+  }
+
+  private TextView button(Context context, String label) {
+    TextView b = text(context, label, 19, Color.WHITE);
+    b.setGravity(Gravity.CENTER);
+    b.setClickable(true);
+    return b;
+  }
+
+  private void styleButton(TextView b, boolean selected) {
+    GradientDrawable bg = new GradientDrawable();
+    bg.setCornerRadius(dp(12));
+    bg.setColor(selected ? ACCENT : Color.argb(60, 255, 255, 255));
+    if (!selected) bg.setStroke(dp(1), Color.argb(90, 255, 255, 255));
+    b.setBackground(bg);
+    b.setTextColor(selected ? Color.WHITE : Color.rgb(230, 230, 230));
+  }
+
+  private TextView text(Context context, String s, int sp, int color) {
+    TextView t = new TextView(context);
+    t.setText(s);
+    t.setTextColor(color);
+    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+    return t;
+  }
+
+  private int dp(int v) {
+    return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+  }
+}
