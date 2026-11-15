@@ -392,7 +392,19 @@ public class MainActivity extends Activity {
     photoSettings = new PhotoSettings(this, getSharedPreferences(PREFS, MODE_PRIVATE), key -> {
       applyPhotoPrefs();
       if (PREF_EDGE_FADE.equals(key)) photos.reload(); // show the change on the next photo now
-    }, this::resetIdle);
+    }, this::resetIdle, new PhotoSettings.UploadPage() {
+      @Override
+      public String url() {
+        String ip = Slideshow.wifiAddress();
+        return photoServer == null || ip == null ? null : "http://" + ip + ":" + PhotoServer.PORT + "/";
+      }
+
+      @Override
+      public String unavailableReason() {
+        return photoServer == null ? "The photo page is off. Set a PIN to turn it on (see the kiosk README)."
+            : "Connect the frame to Wi-Fi to add photos from your phone.";
+      }
+    });
     root.addView(photoSettings, new FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
     applyPhotoFlags(getIntent());

@@ -460,15 +460,19 @@ final class Slideshow extends FrameLayout {
     }
   }
 
-  /** The frame's Wi-Fi IPv4 address, or null when it has none. */
+  /** The frame's Wi-Fi IPv4 address (wlan* first, else any other), or null when it has none. */
   static String wifiAddress() {
     try {
+      String other = null;
       for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
         if (!ni.isUp() || ni.isLoopback()) continue;
         for (InetAddress a : Collections.list(ni.getInetAddresses())) {
-          if (a instanceof Inet4Address && !a.isLoopbackAddress()) return a.getHostAddress();
+          if (!(a instanceof Inet4Address) || a.isLoopbackAddress()) continue;
+          if (ni.getName().startsWith("wlan")) return a.getHostAddress();
+          if (other == null) other = a.getHostAddress();
         }
       }
+      return other;
     } catch (Exception e) {
       Log.w(MainActivity.TAG, "Could not read network addresses", e);
     }

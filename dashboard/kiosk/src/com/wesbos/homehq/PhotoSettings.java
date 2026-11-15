@@ -2,6 +2,7 @@ package com.wesbos.homehq;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -11,6 +12,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -22,7 +24,8 @@ import java.util.Locale;
  * The on-frame photo settings: a dark overlay over the running slideshow with one row of large
  * buttons per setting, the current value highlighted. A choice is saved to the kiosk prefs and
  * applied at once through onChange (given the pref key). Closes on Done, or after a minute
- * without a touch. Nothing network-related or the PIN is shown here.
+ * without a touch. A QR code on the right opens the photo upload page (at the frame's current Wi-Fi
+ * address, read each time the panel opens) on a phone. The PIN is never shown here.
  */
 final class PhotoSettings extends FrameLayout {
   static final long AUTO_CLOSE_MS = 60000;
@@ -31,9 +34,17 @@ final class PhotoSettings extends FrameLayout {
   static final int SOFT_EDGE_DIM = 15;
   static final int HARD_EDGE_DIM = 40;
   static final int NIGHT_STEP_MIN = 15;
+  static final int QR_PANEL_DP = 240;
 
   interface OnChange {
     void changed(String key);
+  }
+
+  /** The photo page URL right now, or null with the reason shown instead of the QR code. */
+  interface UploadPage {
+    String url();
+
+    String unavailableReason();
   }
 
   /** One setting: its button labels, which one is current, and what choosing one does. */
@@ -59,12 +70,18 @@ final class PhotoSettings extends FrameLayout {
   private final List<Row> rows = new ArrayList<>();
   private final List<Runnable> refreshers = new ArrayList<>(); // the night time rows
   private final Runnable autoClose = this::close;
+  private final UploadPage uploadPage;
+  private ImageView qrImage;
+  private TextView qrCaption;
+  private String qrShown; // the URL the QR image currently holds
 
-  PhotoSettings(Context context, SharedPreferences prefs, OnChange onChange, Runnable onClose) {
+  PhotoSettings(Context context, SharedPreferences prefs, OnChange onChange, Runnable onClose,
+      UploadPage uploadPage) {
     super(context);
     this.prefs = prefs;
     this.onChange = onChange;
     this.onClose = onClose;
+    this.uploadPage = uploadPage;
     setBackgroundColor(0xD9000000);
     setClickable(true); // keep touches off the photos and page underneath
     setVisibility(View.GONE);
@@ -155,8 +172,14 @@ final class PhotoSettings extends FrameLayout {
     doneSize.topMargin = dp(24);
     column.addView(done, doneSize);
 
+    LinearLayout sides = new LinearLayout(context);
+    sides.setOrientation(LinearLayout.HORIZONTAL);
+    sides.addView(column, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+    sides.addView(qrView(context), new LinearLayout.LayoutParams(dp(QR_PANEL_DP + 40),
+        LinearLayout.LayoutParams.WRAP_CONTENT));
+
     ScrollView scroll = new ScrollView(context);
-    scroll.addView(column);
+    scroll.addView(sides);
     addView(scroll, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
   }
 
@@ -268,7 +291,73 @@ final class PhotoSettings extends FrameLayout {
     return line;
   }
 
+  /** "Add photos from your phone": a white card with the QR code and the URL under it. */
+  private View qrView(Context context) {
+    LinearLayout box = new LinearLayout(context);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setGravity(Gravity.CENTER_HORIZONTAL);
+    box.setPadding(0, dp(28), dp(40), dp(28));
+    TextView heading = text(context, "Add photos from your phone", 20, Color.rgb(220, 220, 220));
+    heading.setGravity(Gravity.CENTER);
+    box.addView(heading, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    qrImage = new ImageView(context);
+    qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    GradientDrawable card = new GradientDrawable();
+    card.setCornerRadius(dp(12));
+    card.setColor(Color.WHITE);
+    qrImage.setBackground(card);
+    LinearLayout.LayoutParams qrSize = new LinearLayout.LayoutParams(dp(QR_PANEL_DP), dp(QR_PANEL_DP));
+    qrSize.topMargin = dp(14);
+    box.addView(qrImage, qrSize);
+    qrCaption = text(context, "", 16, Color.rgb(200, 200, 200));
+    qrCaption.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams captionSize = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    captionSize.topMargin = dp(10);
+    box.addView(qrCaption, captionSize);
+    return box;
+  }
+
+  private void refreshQr() {
+    String url = uploadPage.url();
+    if (url == null) {
+      qrShown = null;
+      qrImage.setVisibility(View.GONE);
+      qrCaption.setText(uploadPage.unavailableReason());
+      return;
+    }
+    qrCaption.setText("Scan with the camera, or open\n" + url + "\non the home Wi-Fi.");
+    if (url.equals(qrShown)) {
+      qrImage.setVisibility(View.VISIBLE);
+      return;
+    }
+    QrCode qr = QrCode.encode(url);
+    if (qr == null) {
+      qrShown = null;
+      qrImage.setVisibility(View.GONE);
+      return;
+    }
+    // Whole pixels per module plus a 4-module quiet zone, so the code stays sharp when scaled.
+    int quiet = 4;
+    int modules = qr.size + 2 * quiet;
+    int scale = Math.max(1, dp(QR_PANEL_DP) / modules);
+    int px = modules * scale;
+    int[] pixels = new int[px * px];
+    for (int y = 0; y < px; y++) {
+      for (int x = 0; x < px; x++) {
+        int mx = x / scale - quiet, my = y / scale - quiet;
+        boolean dark = mx >= 0 && my >= 0 && mx < qr.size && my < qr.size && qr.dark(mx, my);
+        pixels[y * px + x] = dark ? Color.BLACK : Color.WHITE;
+      }
+    }
+    qrImage.setImageBitmap(Bitmap.createBitmap(pixels, px, px, Bitmap.Config.ARGB_8888));
+    qrImage.setVisibility(View.VISIBLE);
+    qrShown = url;
+  }
+
   private void refresh() {
+    refreshQr();
     for (Runnable r : refreshers) r.run();
     for (Row row : rows) {
       int current = row.current();
