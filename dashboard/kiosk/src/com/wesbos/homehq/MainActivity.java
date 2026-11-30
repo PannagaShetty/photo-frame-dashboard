@@ -113,6 +113,9 @@ public class MainActivity extends Activity {
   static final int DEFAULT_NIGHT_START = 22 * 60;
   static final int DEFAULT_NIGHT_END = 8 * 60 + 30;
   static final long NIGHT_CHECK_MS = 20000;
+  // Once a day at this hour, reload the hidden dashboard so its page memory doesn't keep growing.
+  // On 1 GB frames a long-running Home Assistant page grew until Android killed the kiosk.
+  static final int DAILY_RELOAD_HOUR = 4;
   static final float SWIPE_MIN_PX = 80;
   static final long SETTINGS_HOLD_MS = 1200;
   static final float SETTINGS_SLOP_PX = 40;
@@ -162,6 +165,7 @@ public class MainActivity extends Activity {
   private boolean pageFailed;
   // A retry is queued: keep the offline screen up until it runs, even if the failed load "finishes".
   private boolean retryPending;
+  private int lastReloadDay = -1;
   private LinearLayout offline;
   private TextView offlineTitle, offlineText;
   private Button signIn;
@@ -223,6 +227,7 @@ public class MainActivity extends Activity {
       boolean n = isNight();
       if (n && photos.getVisibility() == View.VISIBLE && !photoSettings.isOpen()) showNight();
       else if (!n && night.getVisibility() == View.VISIBLE) showPhotos(idleSeconds() > 0);
+      dailyReload();
       handler.postDelayed(nightCheck, NIGHT_CHECK_MS);
     }
   };
@@ -928,6 +933,22 @@ public class MainActivity extends Activity {
 
   static int minuteOfDay(int m) {
     return ((m % (24 * 60)) + 24 * 60) % (24 * 60);
+  }
+
+  /**
+   * Reloads the dashboard once a day at DAILY_RELOAD_HOUR, but only while photos or the night
+   * screen cover it, so nobody sees the reload. If the dashboard is in use, the next check
+   * (every NIGHT_CHECK_MS) within that hour tries again.
+   */
+  private void dailyReload() {
+    Calendar c = Calendar.getInstance();
+    int day = c.get(Calendar.DAY_OF_YEAR);
+    if (c.get(Calendar.HOUR_OF_DAY) != DAILY_RELOAD_HOUR || day == lastReloadDay) return;
+    boolean covered = photos.getVisibility() == View.VISIBLE || night.getVisibility() == View.VISIBLE;
+    if (!covered || retryPending || portalMode || web == null) return;
+    lastReloadDay = day;
+    Log.i(TAG, "Daily reload of the dashboard to free page memory");
+    web.reload();
   }
 
   /** Whether now is inside the night hours; the hours may run past midnight. */
