@@ -10,10 +10,10 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -29,14 +29,15 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * Native Home Assistant control cards, replacing the old WebView dashboard.
- * Talks straight to the HA REST API (no browser, no remote dashboard to host).
+ * Native Home Assistant control cards, replacing the old WebView dashboard. Styled as tiles
+ * (icon badge + state-coloured background, like the HA app's own tile cards) rather than plain
+ * buttons. Talks straight to the HA REST API (no browser, no remote dashboard to host).
  *
  * Set the HA base URL and a long-lived access token once, saved for every later launch:
  *   adb shell am start -n com.wesbos.homehq/.MainActivity --es ha_url http://192.168.0.240 --es ha_token <token>
  *
- * Devices are hardcoded below (ENTITIES) rather than discovered, since this frame only ever
- * controls the same five things. Add a row to ENTITIES to wire up another entity.
+ * Devices are hardcoded below (the addXxxCard calls in build()) rather than discovered, since
+ * this frame only ever controls the same five things.
  */
 public class HaCards extends FrameLayout {
   private static final String TAG = "HomeHQ-HA";
@@ -49,13 +50,25 @@ public class HaCards extends FrameLayout {
   private static final int READ_TIMEOUT_MS = 5000;
 
   // Ceiling fan has no named presets (preset_modes: null) on this install, just a raw
-  // percentage (percentage_step: 1.0) - map simple speed buttons onto percentages ourselves.
-  private static final int[] FAN_SPEEDS = {0, 33, 66, 100};
-  private static final String[] FAN_SPEED_LABELS = {"Off", "Low", "Med", "High"};
-  private static final String[] AC_MODES = {"auto", "cool", "dry", "fan_only", "heat"};
-  private static final String[] AC_MODE_LABELS = {"Auto", "Cool", "Dry", "Fan", "Heat"};
+  // percentage (percentage_step: 1.0); the SeekBar reports 0-100 directly.
+  private static final String[] AC_MODES = {"cool", "dry", "fan_only", "auto", "heat"};
+  private static final String[] AC_MODE_ICONS = {"\u2744", "\uD83D\uDCA7", "\uD83C\uDF00", "\uD83D\uDD04", "\uD83D\uDD25"};
   private static final String[] AC_FAN_MODES = {"auto", "low", "medium", "high"};
   private static final String[] AC_FAN_LABELS = {"Auto", "Low", "Med", "High"};
+
+  // Palette: dark app background, warm "on" tiles (like HA's own light tile cards), dark "off"
+  // tiles, and a separate near-black climate card that stays dark regardless of state.
+  private static final int BG = Color.rgb(15, 15, 17);
+  private static final int TILE_ON_BG = Color.rgb(237, 228, 211);
+  private static final int TILE_ON_FG = Color.rgb(30, 28, 25);
+  private static final int TILE_OFF_BG = Color.rgb(40, 40, 43);
+  private static final int TILE_OFF_FG = Color.rgb(235, 235, 235);
+  private static final int BADGE_ON = Color.rgb(245, 197, 107);
+  private static final int BADGE_OFF = Color.rgb(75, 75, 78);
+  private static final int MUTED = Color.rgb(150, 150, 150);
+  private static final int CLIMATE_BG = Color.rgb(26, 26, 29);
+  private static final int CHIP_BG = Color.rgb(46, 46, 50);
+  private static final int CHIP_ACTIVE = Color.rgb(41, 121, 255);
 
   private final SharedPreferences prefs;
   private final Handler handler = new Handler(Looper.getMainLooper());
@@ -74,7 +87,7 @@ public class HaCards extends FrameLayout {
   public HaCards(Context ctx, SharedPreferences prefs) {
     super(ctx);
     this.prefs = prefs;
-    setBackgroundColor(Color.rgb(17, 17, 17));
+    setBackgroundColor(BG);
     build();
   }
 
@@ -84,115 +97,126 @@ public class HaCards extends FrameLayout {
 
   private void build() {
     ScrollView scroll = new ScrollView(getContext());
-    LinearLayout column = new LinearLayout(getContext());
-    column.setOrientation(LinearLayout.VERTICAL);
-    column.setPadding(dp(24), dp(20), dp(24), dp(20));
+    LinearLayout outer = new LinearLayout(getContext());
+    outer.setOrientation(LinearLayout.VERTICAL);
+    outer.setPadding(dp(20), dp(16), dp(20), dp(16));
 
     status = new TextView(getContext());
-    status.setTextColor(Color.rgb(150, 150, 150));
-    status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-    status.setPadding(0, 0, 0, dp(12));
-    column.addView(status);
+    status.setTextColor(MUTED);
+    status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+    status.setPadding(0, 0, 0, dp(10));
+    outer.addView(status);
 
-    addToggleCard(column, "Tube Light", "switch.room_switch_switch_2", "switch");
-    addToggleCard(column, "Air Bed", "switch.room_switch_switch_3", "switch");
-    addFanCard(column, "Ceiling Fan", "fan.room_fan_room_fan");
-    addAcCard(column, "Panasonic AC", "climate.bedroom_panasonic_ac_panasonic_ac");
-    addToggleCard(column, "AC Plug", "switch.bedroom_ac_plug", "switch");
+    LinearLayout columns = new LinearLayout(getContext());
+    columns.setOrientation(LinearLayout.HORIZONTAL);
+    outer.addView(columns, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-    scroll.addView(column, new ScrollView.LayoutParams(
+    LinearLayout left = new LinearLayout(getContext());
+    left.setOrientation(LinearLayout.VERTICAL);
+    columns.addView(left, weighted(1f, dp(12)));
+
+    LinearLayout right = new LinearLayout(getContext());
+    right.setOrientation(LinearLayout.VERTICAL);
+    columns.addView(right, weighted(1.1f, 0));
+
+    LinearLayout row1 = new LinearLayout(getContext());
+    row1.setOrientation(LinearLayout.HORIZONTAL);
+    left.addView(row1, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    addToggleTile(row1, "Tube Light", "\uD83D\uDCA1", "switch.room_switch_switch_2", "switch", true);
+    addToggleTile(row1, "Air Bed", "\uD83D\uDECF", "switch.room_switch_switch_3", "switch", false);
+
+    LinearLayout row2 = new LinearLayout(getContext());
+    row2.setOrientation(LinearLayout.HORIZONTAL);
+    left.addView(row2, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    addToggleTile(row2, "AC Plug", "\uD83D\uDD0C", "switch.bedroom_ac_plug", "switch", true);
+    View spacer = new View(getContext());
+    row2.addView(spacer, weighted(1f, dp(12)));
+
+    addFanCard(left, "Ceiling Fan", "fan.room_fan_room_fan");
+    addAcCard(right, "Panasonic AC", "climate.bedroom_panasonic_ac_panasonic_ac");
+
+    scroll.addView(outer, new ScrollView.LayoutParams(
         ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
     addView(scroll, new FrameLayout.LayoutParams(
         FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
   }
 
-  // ---- card scaffolding -----------------------------------------------------------------
-
-  private LinearLayout cardShell(LinearLayout parent, String title) {
-    LinearLayout card = new LinearLayout(getContext());
-    card.setOrientation(LinearLayout.VERTICAL);
-    GradientDrawable bg = new GradientDrawable();
-    bg.setColor(Color.argb(220, 32, 32, 32));
-    bg.setCornerRadius(dp(14));
-    bg.setStroke(dp(1), Color.rgb(70, 70, 70));
-    card.setBackground(bg);
-    card.setPadding(dp(20), dp(16), dp(20), dp(16));
-    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-    lp.bottomMargin = dp(16);
-    parent.addView(card, lp);
-
-    TextView label = new TextView(getContext());
-    label.setText(title);
-    label.setTextColor(Color.WHITE);
-    label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
-    label.setPadding(0, 0, 0, dp(10));
-    card.addView(label);
-    return card;
-  }
-
-  private Button pill(String text) {
-    Button b = new Button(getContext());
-    b.setText(text);
-    b.setAllCaps(false);
-    b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-    b.setTextColor(Color.WHITE);
-    b.setPadding(dp(18), dp(10), dp(18), dp(10));
-    paintPill(b, false);
-    return b;
-  }
-
-  private void paintPill(Button b, boolean active) {
-    GradientDrawable d = new GradientDrawable();
-    d.setCornerRadius(dp(10));
-    if (active) {
-      d.setColor(Color.rgb(46, 125, 50));
-      d.setStroke(dp(1), Color.rgb(102, 187, 106));
-    } else {
-      d.setColor(Color.rgb(55, 55, 55));
-      d.setStroke(dp(1), Color.rgb(90, 90, 90));
-    }
-    b.setBackground(d);
-  }
-
-  private LinearLayout row(LinearLayout parent) {
-    LinearLayout r = new LinearLayout(getContext());
-    r.setOrientation(LinearLayout.HORIZONTAL);
-    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-    lp.topMargin = dp(6);
-    parent.addView(r, lp);
-    return r;
-  }
-
-  private LinearLayout.LayoutParams gap() {
-    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-    lp.rightMargin = dp(10);
+  private LinearLayout.LayoutParams weighted(float weight, int rightMargin) {
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight);
+    lp.rightMargin = rightMargin;
     return lp;
   }
 
-  // ---- simple on/off switches -----------------------------------------------------------
+  // ---- shared tile/card chrome ------------------------------------------------------------
 
-  private void addToggleCard(LinearLayout parent, String title, String entityId, String domain) {
-    LinearLayout card = cardShell(parent, title);
-    Button toggle = pill("...");
-    LinearLayout r = row(card);
-    r.addView(toggle, gap());
-    ToggleCard c = new ToggleCard(entityId, domain, toggle);
-    toggle.setOnClickListener(v -> callService(domain, c.isOn ? "turn_off" : "turn_on", entityId, null));
+  private GradientDrawable roundedBg(int color, int radiusDp) {
+    GradientDrawable d = new GradientDrawable();
+    d.setColor(color);
+    d.setCornerRadius(dp(radiusDp));
+    return d;
+  }
+
+  private TextView badge(String emoji, int bgColor) {
+    TextView b = new TextView(getContext());
+    b.setText(emoji);
+    b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+    b.setGravity(Gravity.CENTER);
+    b.setBackground(roundedBg(bgColor, 28));
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+    lp.bottomMargin = dp(10);
+    b.setLayoutParams(lp);
+    return b;
+  }
+
+  // ---- simple on/off tiles (Tube Light, Air Bed, AC Plug) ---------------------------------
+
+  private void addToggleTile(LinearLayout parent, String title, String emoji, String entityId,
+      String domain, boolean marginRight) {
+    LinearLayout tile = new LinearLayout(getContext());
+    tile.setOrientation(LinearLayout.VERTICAL);
+    tile.setPadding(dp(16), dp(16), dp(16), dp(14));
+    tile.setClickable(true);
+    tile.setFocusable(true);
+
+    TextView icon = badge(emoji, BADGE_OFF);
+    tile.addView(icon);
+    TextView label = new TextView(getContext());
+    label.setText(title);
+    label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+    label.setTypeface(label.getTypeface(), android.graphics.Typeface.BOLD);
+    tile.addView(label);
+    TextView stateText = new TextView(getContext());
+    stateText.setText("...");
+    stateText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+    stateText.setPadding(0, dp(4), 0, 0);
+    tile.addView(stateText);
+
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+    if (marginRight) lp.rightMargin = dp(12);
+    lp.bottomMargin = dp(12);
+    parent.addView(tile, lp);
+
+    ToggleCard c = new ToggleCard(entityId, domain, tile, icon, label, stateText);
+    tile.setOnClickListener(v -> callService(domain, c.isOn ? "turn_off" : "turn_on", entityId, null));
     cards.add(c);
   }
 
   private class ToggleCard implements Card {
     final String entityId, domain;
-    final Button toggle;
+    final LinearLayout tile;
+    final TextView icon, label, stateText;
     boolean isOn;
 
-    ToggleCard(String entityId, String domain, Button toggle) {
+    ToggleCard(String entityId, String domain, LinearLayout tile, TextView icon, TextView label, TextView stateText) {
       this.entityId = entityId;
       this.domain = domain;
-      this.toggle = toggle;
+      this.tile = tile;
+      this.icon = icon;
+      this.label = label;
+      this.stateText = stateText;
     }
 
     @Override
@@ -201,59 +225,116 @@ public class HaCards extends FrameLayout {
     @Override
     public void applyState(JSONObject state) {
       isOn = "on".equals(state.optString("state"));
-      toggle.setText(isOn ? "On" : "Off");
-      paintPill(toggle, isOn);
+      paint();
+      stateText.setText(isOn ? "On" : "Off");
     }
 
     @Override
     public void applyUnknown() {
-      toggle.setText("?");
-      paintPill(toggle, false);
+      stateText.setText("?");
+    }
+
+    private void paint() {
+      tile.setBackground(roundedBg(isOn ? TILE_ON_BG : TILE_OFF_BG, 16));
+      int fg = isOn ? TILE_ON_FG : TILE_OFF_FG;
+      label.setTextColor(fg);
+      stateText.setTextColor(isOn ? Color.rgb(90, 85, 70) : MUTED);
+      icon.setBackground(roundedBg(isOn ? BADGE_ON : BADGE_OFF, 28));
     }
   }
 
-  // ---- ceiling fan: power + speed buttons ------------------------------------------------
+  // ---- ceiling fan: wide card, power + slider ---------------------------------------------
 
   private void addFanCard(LinearLayout parent, String title, String entityId) {
-    LinearLayout card = cardShell(parent, title);
-    Button power = pill("...");
-    LinearLayout powerRow = row(card);
-    powerRow.addView(power, gap());
+    LinearLayout card = new LinearLayout(getContext());
+    card.setOrientation(LinearLayout.VERTICAL);
+    card.setBackground(roundedBg(TILE_OFF_BG, 16));
+    card.setPadding(dp(16), dp(14), dp(16), dp(14));
+    LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    cardLp.bottomMargin = dp(12);
+    parent.addView(card, cardLp);
 
-    Button[] speedButtons = new Button[FAN_SPEEDS.length];
-    LinearLayout speedRow = row(card);
-    for (int i = 0; i < FAN_SPEEDS.length; i++) {
-      speedButtons[i] = pill(FAN_SPEED_LABELS[i]);
-      speedRow.addView(speedButtons[i], gap());
-    }
+    LinearLayout header = new LinearLayout(getContext());
+    header.setOrientation(LinearLayout.HORIZONTAL);
+    header.setGravity(Gravity.CENTER_VERTICAL);
+    card.addView(header, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-    FanCard c = new FanCard(entityId, power, speedButtons);
+    TextView icon = badge("\uD83C\uDF00", BADGE_OFF);
+    ((LinearLayout.LayoutParams) icon.getLayoutParams()).bottomMargin = 0;
+    ((LinearLayout.LayoutParams) icon.getLayoutParams()).rightMargin = dp(12);
+    header.addView(icon);
+
+    LinearLayout titleCol = new LinearLayout(getContext());
+    titleCol.setOrientation(LinearLayout.VERTICAL);
+    header.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+    TextView label = new TextView(getContext());
+    label.setText(title);
+    label.setTextColor(TILE_OFF_FG);
+    label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+    label.setTypeface(label.getTypeface(), android.graphics.Typeface.BOLD);
+    titleCol.addView(label);
+    TextView stateText = new TextView(getContext());
+    stateText.setText("...");
+    stateText.setTextColor(MUTED);
+    stateText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+    titleCol.addView(stateText);
+
+    TextView power = new TextView(getContext());
+    power.setText("\u26A1");
+    power.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+    power.setGravity(Gravity.CENTER);
+    power.setTextColor(Color.WHITE);
+    power.setBackground(roundedBg(CHIP_BG, 24));
+    power.setClickable(true);
+    LinearLayout.LayoutParams powerLp = new LinearLayout.LayoutParams(dp(44), dp(44));
+    header.addView(power, powerLp);
+
+    SeekBar seek = new SeekBar(getContext());
+    seek.setMax(100);
+    LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    seekLp.topMargin = dp(10);
+    card.addView(seek, seekLp);
+
+    FanCard c = new FanCard(entityId, card, icon, stateText, power, seek);
     power.setOnClickListener(v -> callService("fan", c.isOn ? "turn_off" : "turn_on", entityId, null));
-    for (int i = 0; i < FAN_SPEEDS.length; i++) {
-      int percentage = FAN_SPEEDS[i];
-      speedButtons[i].setOnClickListener(v -> {
-        if (percentage == 0) {
+    seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+      @Override public void onProgressChanged(SeekBar s, int progress, boolean fromUser) { }
+
+      @Override public void onStartTrackingTouch(SeekBar s) { c.userDragging = true; }
+
+      @Override public void onStopTrackingTouch(SeekBar s) {
+        c.userDragging = false;
+        int pct = s.getProgress();
+        if (pct == 0) {
           callService("fan", "turn_off", entityId, null);
         } else {
           JSONObject body = new JSONObject();
-          try { body.put("percentage", percentage); } catch (JSONException ignored) { }
+          try { body.put("percentage", pct); } catch (JSONException ignored) { }
           callService("fan", "set_percentage", entityId, body);
         }
-      });
-    }
+      }
+    });
     cards.add(c);
   }
 
   private class FanCard implements Card {
     final String entityId;
-    final Button power;
-    final Button[] speedButtons;
+    final LinearLayout card;
+    final TextView icon, stateText, power;
+    final SeekBar seek;
     boolean isOn;
+    boolean userDragging;
 
-    FanCard(String entityId, Button power, Button[] speedButtons) {
+    FanCard(String entityId, LinearLayout card, TextView icon, TextView stateText, TextView power, SeekBar seek) {
       this.entityId = entityId;
+      this.card = card;
+      this.icon = icon;
+      this.stateText = stateText;
       this.power = power;
-      this.speedButtons = speedButtons;
+      this.seek = seek;
     }
 
     @Override
@@ -262,89 +343,153 @@ public class HaCards extends FrameLayout {
     @Override
     public void applyState(JSONObject state) {
       isOn = "on".equals(state.optString("state"));
-      power.setText(isOn ? "On" : "Off");
-      paintPill(power, isOn);
-      int pct = state.optJSONObject("attributes") != null
-          ? state.optJSONObject("attributes").optInt("percentage", -1) : -1;
-      for (int i = 0; i < FAN_SPEEDS.length; i++) {
-        boolean active = isOn && pct >= 0 && closest(pct) == i;
-        paintPill(speedButtons[i], active);
-      }
-    }
-
-    private int closest(int pct) {
-      int best = 0, bestDiff = Integer.MAX_VALUE;
-      for (int i = 0; i < FAN_SPEEDS.length; i++) {
-        int diff = Math.abs(FAN_SPEEDS[i] - pct);
-        if (diff < bestDiff) { bestDiff = diff; best = i; }
-      }
-      return best;
+      card.setBackground(roundedBg(isOn ? TILE_ON_BG : TILE_OFF_BG, 16));
+      icon.setBackground(roundedBg(isOn ? BADGE_ON : BADGE_OFF, 28));
+      power.setBackground(roundedBg(isOn ? CHIP_ACTIVE : CHIP_BG, 24));
+      JSONObject attrs = state.optJSONObject("attributes");
+      int pct = attrs != null ? attrs.optInt("percentage", 0) : 0;
+      stateText.setText(isOn ? ("On \u2014 " + pct + "%") : "Off");
+      if (!userDragging) seek.setProgress(isOn ? pct : 0);
     }
 
     @Override
     public void applyUnknown() {
-      power.setText("?");
-      paintPill(power, false);
-      for (Button b : speedButtons) paintPill(b, false);
+      stateText.setText("?");
     }
   }
 
-  // ---- Panasonic AC: power + mode + temperature + fan speed ------------------------------
+  // ---- Panasonic AC: dark climate card -----------------------------------------------------
 
   private void addAcCard(LinearLayout parent, String title, String entityId) {
-    LinearLayout card = cardShell(parent, title);
+    LinearLayout card = new LinearLayout(getContext());
+    card.setOrientation(LinearLayout.VERTICAL);
+    card.setBackground(roundedBg(CLIMATE_BG, 20));
+    card.setPadding(dp(20), dp(18), dp(20), dp(18));
+    parent.addView(card, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-    Button power = pill("...");
-    TextView temp = new TextView(getContext());
-    temp.setTextColor(Color.WHITE);
-    temp.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-    temp.setGravity(Gravity.CENTER);
-    temp.setMinWidth(dp(64));
-    Button minus = pill("-");
-    Button plus = pill("+");
-    LinearLayout topRow = row(card);
-    topRow.addView(power, gap());
-    topRow.addView(minus, gap());
-    topRow.addView(temp, gap());
-    topRow.addView(plus, gap());
+    TextView titleView = new TextView(getContext());
+    titleView.setText(title);
+    titleView.setTextColor(Color.WHITE);
+    titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19);
+    titleView.setTypeface(titleView.getTypeface(), android.graphics.Typeface.BOLD);
+    card.addView(titleView);
 
-    Button[] modeButtons = new Button[AC_MODES.length];
-    LinearLayout modeRow = row(card);
+    // Centre block: a ring (decorative, not a drag control) with the mode + temperature inside.
+    FrameLayout ringFrame = new FrameLayout(getContext());
+    LinearLayout.LayoutParams ringLp = new LinearLayout.LayoutParams(dp(220), dp(220));
+    ringLp.gravity = Gravity.CENTER_HORIZONTAL;
+    ringLp.topMargin = dp(16);
+    ringLp.bottomMargin = dp(16);
+    card.addView(ringFrame, ringLp);
+
+    GradientDrawable donut = new GradientDrawable();
+    donut.setShape(GradientDrawable.OVAL);
+    // A true ring (setInnerRadius/setInnerRadiusRatio) needs API 29+; this frame is API 27,
+    // so use a plain filled disc behind the temperature instead of a progress ring.
+    donut.setColor(Color.rgb(38, 38, 42));
+    View ring = new View(getContext());
+    ring.setBackground(donut);
+    ringFrame.addView(ring, new FrameLayout.LayoutParams(dp(220), dp(220)));
+
+    LinearLayout ringCenter = new LinearLayout(getContext());
+    ringCenter.setOrientation(LinearLayout.VERTICAL);
+    ringCenter.setGravity(Gravity.CENTER);
+    ringFrame.addView(ringCenter, new FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+    TextView modeText = new TextView(getContext());
+    modeText.setText("Off");
+    modeText.setTextColor(MUTED);
+    modeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+    modeText.setGravity(Gravity.CENTER);
+    ringCenter.addView(modeText);
+    TextView tempView = new TextView(getContext());
+    tempView.setText("24\u00b0");
+    tempView.setTextColor(Color.WHITE);
+    tempView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 48);
+    tempView.setGravity(Gravity.CENTER);
+    ringCenter.addView(tempView);
+    LinearLayout stepRow = new LinearLayout(getContext());
+    stepRow.setOrientation(LinearLayout.HORIZONTAL);
+    stepRow.setGravity(Gravity.CENTER);
+    ringCenter.addView(stepRow, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    TextView minus = chip("\u2212");
+    TextView plus = chip("+");
+    LinearLayout.LayoutParams stepLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+    stepLp.leftMargin = dp(8);
+    stepLp.rightMargin = dp(8);
+    stepLp.topMargin = dp(6);
+    stepRow.addView(minus, stepLp);
+    stepRow.addView(plus, stepLp);
+
+    LinearLayout modeRow = new LinearLayout(getContext());
+    modeRow.setOrientation(LinearLayout.HORIZONTAL);
+    modeRow.setGravity(Gravity.CENTER);
+    card.addView(modeRow, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+    TextView[] modeChips = new TextView[AC_MODES.length];
     for (int i = 0; i < AC_MODES.length; i++) {
-      modeButtons[i] = pill(AC_MODE_LABELS[i]);
-      modeRow.addView(modeButtons[i], gap());
+      modeChips[i] = chip(AC_MODE_ICONS[i]);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(48));
+      lp.rightMargin = dp(10);
+      modeRow.addView(modeChips[i], lp);
     }
+    TextView power = new TextView(getContext());
+    power.setText("\u26A1");
+    power.setTextColor(Color.WHITE);
+    power.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+    power.setGravity(Gravity.CENTER);
+    power.setBackground(roundedBg(CHIP_BG, 24));
+    power.setClickable(true);
+    modeRow.addView(power, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
-    Button[] fanButtons = new Button[AC_FAN_MODES.length];
-    LinearLayout fanRow = row(card);
+    LinearLayout fanRow = new LinearLayout(getContext());
+    fanRow.setOrientation(LinearLayout.HORIZONTAL);
+    fanRow.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams fanRowLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    fanRowLp.topMargin = dp(12);
+    card.addView(fanRow, fanRowLp);
+    TextView[] fanChips = new TextView[AC_FAN_MODES.length];
     for (int i = 0; i < AC_FAN_MODES.length; i++) {
-      fanButtons[i] = pill(AC_FAN_LABELS[i]);
-      fanRow.addView(fanButtons[i], gap());
+      fanChips[i] = chip(AC_FAN_LABELS[i]);
+      fanChips[i].setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36));
+      lp.rightMargin = dp(8);
+      lp.leftMargin = dp(2);
+      fanChips[i].setPadding(dp(14), 0, dp(14), 0);
+      fanRow.addView(fanChips[i], lp);
     }
 
-    AcCard c = new AcCard(entityId, power, temp, modeButtons, fanButtons);
-    power.setOnClickListener(v -> {
-      if (c.isOn) {
-        setHvacMode(entityId, "off");
-      } else {
-        setHvacMode(entityId, c.lastMode != null ? c.lastMode : "cool");
-      }
-    });
+    AcCard c = new AcCard(entityId, modeText, tempView, modeChips, power, fanChips);
+    power.setOnClickListener(v -> setHvacMode(entityId, c.isOn ? "off" : (c.lastMode != null ? c.lastMode : "cool")));
     minus.setOnClickListener(v -> c.nudgeTemp(-1));
     plus.setOnClickListener(v -> c.nudgeTemp(1));
     for (int i = 0; i < AC_MODES.length; i++) {
       String mode = AC_MODES[i];
-      modeButtons[i].setOnClickListener(v -> setHvacMode(entityId, mode));
+      modeChips[i].setOnClickListener(v -> setHvacMode(entityId, mode));
     }
     for (int i = 0; i < AC_FAN_MODES.length; i++) {
       String fanMode = AC_FAN_MODES[i];
-      fanButtons[i].setOnClickListener(v -> {
+      fanChips[i].setOnClickListener(v -> {
         JSONObject body = new JSONObject();
         try { body.put("fan_mode", fanMode); } catch (JSONException ignored) { }
         callService("climate", "set_fan_mode", entityId, body);
       });
     }
     cards.add(c);
+  }
+
+  private TextView chip(String text) {
+    TextView t = new TextView(getContext());
+    t.setText(text);
+    t.setTextColor(Color.WHITE);
+    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+    t.setGravity(Gravity.CENTER);
+    t.setBackground(roundedBg(CHIP_BG, 24));
+    t.setClickable(true);
+    return t;
   }
 
   private void setHvacMode(String entityId, String mode) {
@@ -355,20 +500,19 @@ public class HaCards extends FrameLayout {
 
   private class AcCard implements Card {
     final String entityId;
-    final Button power;
-    final TextView tempView;
-    final Button[] modeButtons;
-    final Button[] fanButtons;
+    final TextView modeText, tempView, power;
+    final TextView[] modeChips, fanChips;
     boolean isOn;
     String lastMode;
     int temp = 24;
 
-    AcCard(String entityId, Button power, TextView tempView, Button[] modeButtons, Button[] fanButtons) {
+    AcCard(String entityId, TextView modeText, TextView tempView, TextView[] modeChips, TextView power, TextView[] fanChips) {
       this.entityId = entityId;
-      this.power = power;
+      this.modeText = modeText;
       this.tempView = tempView;
-      this.modeButtons = modeButtons;
-      this.fanButtons = fanButtons;
+      this.modeChips = modeChips;
+      this.power = power;
+      this.fanChips = fanChips;
     }
 
     @Override
@@ -389,24 +533,30 @@ public class HaCards extends FrameLayout {
       String hvac = state.optString("state", "off");
       isOn = !"off".equals(hvac);
       if (isOn) lastMode = hvac;
-      power.setText(isOn ? "On" : "Off");
-      paintPill(power, isOn);
+      modeText.setText(isOn ? capitalize(hvac) : "Off");
+      power.setBackground(roundedBg(isOn ? CHIP_ACTIVE : CHIP_BG, 24));
       JSONObject attrs = state.optJSONObject("attributes");
       if (attrs != null) {
         temp = (int) attrs.optDouble("temperature", temp);
         tempView.setText(temp + "\u00b0");
         String fanMode = attrs.optString("fan_mode", "");
-        for (int i = 0; i < AC_MODES.length; i++) paintPill(modeButtons[i], isOn && AC_MODES[i].equals(hvac));
-        for (int i = 0; i < AC_FAN_MODES.length; i++) paintPill(fanButtons[i], isOn && AC_FAN_MODES[i].equals(fanMode));
+        for (int i = 0; i < AC_MODES.length; i++) {
+          modeChips[i].setBackground(roundedBg(isOn && AC_MODES[i].equals(hvac) ? CHIP_ACTIVE : CHIP_BG, 24));
+        }
+        for (int i = 0; i < AC_FAN_MODES.length; i++) {
+          fanChips[i].setBackground(roundedBg(isOn && AC_FAN_MODES[i].equals(fanMode) ? CHIP_ACTIVE : CHIP_BG, 24));
+        }
       }
     }
 
     @Override
     public void applyUnknown() {
-      power.setText("?");
-      paintPill(power, false);
-      for (Button b : modeButtons) paintPill(b, false);
-      for (Button b : fanButtons) paintPill(b, false);
+      modeText.setText("?");
+    }
+
+    private String capitalize(String s) {
+      if (s == null || s.isEmpty()) return s;
+      return Character.toUpperCase(s.charAt(0)) + s.substring(1).replace('_', ' ');
     }
   }
 
